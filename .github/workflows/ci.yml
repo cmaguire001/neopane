@@ -15,19 +15,58 @@ concurrency:
 
 env:
   CARGO_TERM_COLOR: always
+  CARGO_INCREMENTAL: "0"
+  CARGO_PROFILE_DEV_DEBUG: "0"
 
 jobs:
-  test:
-    name: fmt, clippy, test (${{ matrix.label }})
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          - label: stable
-            runner: blacksmith-6vcpu-macos-latest
-          - label: Linux
-            runner: ubuntu-latest
-    runs-on: ${{ matrix.runner }}
+  changes:
+    name: Detect changed surfaces
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    outputs:
+      run_macos: ${{ steps.filter.outputs.run_macos }}
+    steps:
+      - uses: actions/checkout@v7
+        if: github.event_name == 'pull_request'
+        with:
+          fetch-depth: 2
+          persist-credentials: false
+      - name: Determine macOS check eligibility
+        id: filter
+        run: |
+          set -euo pipefail
+          if [ "${EVENT_NAME}" = "workflow_dispatch" ]; then
+            echo "run_macos=true" >> "${GITHUB_OUTPUT}"
+            exit 0
+          fi
+          if [ "${EVENT_NAME}" != "pull_request" ]; then
+            # PRs already ran macOS CI before merge; Linux stable + MSRV still verify main.
+            echo "run_macos=false" >> "${GITHUB_OUTPUT}"
+            exit 0
+          fi
+          if [ "${IS_RELEASE_PLEASE}" = "true" ]; then
+            echo "run_macos=false" >> "${GITHUB_OUTPUT}"
+            exit 0
+          fi
+          if ! git rev-parse --verify HEAD^2 >/dev/null 2>&1; then
+            echo "run_macos=true" >> "${GITHUB_OUTPUT}"
+            exit 0
+          fi
+          changed="$(git -c core.quotepath=false diff --no-renames --name-only HEAD^1 HEAD)"
+          echo "Changed files:"
+          printf '%s\n' "${changed}"
+          if grep -Eq '^(Cargo\.toml$|Cargo\.lock$|src/|tests/|scripts/install-|\.config/nextest\.toml$|\.github/workflows/ci\.yml$|\.github/actions/setup-test-tools/)' <<< "${changed}"; then
+            echo "run_macos=true" >> "${GITHUB_OUTPUT}"
+          else
+            echo "run_macos=false" >> "${GITHUB_OUTPUT}"
+          fi
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          IS_RELEASE_PLEASE: ${{ github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository && startsWith(github.head_ref, 'release-please--') && github.event.pull_request.user.type == 'Bot' }}
+
+  test-linux:
+    name: fmt, clippy, test (Linux)
+    runs-on: ubuntu-latest
     timeout-minutes: 15
     steps:
       - uses: actions/checkout@v7
@@ -37,6 +76,30 @@ jobs:
         with:
           components: rustfmt, clippy
       - run: cargo fmt --check
+      - uses: taiki-e/install-action@v2
+        with:
+          tool: nextest
+      - uses: Swatinem/rust-cache@v2
+      - uses: ./.github/actions/setup-test-tools
+      - run: cargo clippy --locked --all-targets -- -D warnings
+      - run: cargo nextest run --profile ci --locked
+      - run: cargo test --doc --locked
+
+  # Keep the check name as "fmt, clippy, test (stable)" to match the main branch ruleset.
+  # When skipped via `if:`, GitHub reports the check as skipped, which satisfies the ruleset.
+  test-macos:
+    name: fmt, clippy, test (stable)
+    needs: changes
+    if: needs.changes.outputs.run_macos == 'true'
+    runs-on: macos-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
       - uses: taiki-e/install-action@v2
         with:
           tool: nextest
