@@ -30,8 +30,6 @@ on:
       - .github/workflows/release.yml
       - install.sh
       - scripts/homebrew-formula.sh
-      - Cargo.toml
-      - Cargo.lock
       - release-please-config.json
 
 permissions:
@@ -43,18 +41,24 @@ concurrency:
 
 env:
   CARGO_TERM_COLOR: always
+  CARGO_INCREMENTAL: "0"
 
 jobs:
-  build:
+  build-linux:
     name: ${{ matrix.target }}
+    if: >-
+      ${{
+        github.event_name != 'pull_request'
+        || !(
+          github.event.pull_request.head.repo.full_name == github.repository
+          && (startsWith(github.head_ref, 'release-please--') || startsWith(github.head_ref, 'dependabot/'))
+          && github.event.pull_request.user.type == 'Bot'
+        )
+      }}
     strategy:
       fail-fast: false
       matrix:
         include:
-          - runner: blacksmith-6vcpu-macos-15
-            target: aarch64-apple-darwin
-          - runner: blacksmith-6vcpu-macos-15
-            target: x86_64-apple-darwin
           # musl, linked statically, for any Linux whatever its glibc
           - runner: ubuntu-24.04
             target: x86_64-unknown-linux-musl
@@ -62,8 +66,6 @@ jobs:
             target: aarch64-unknown-linux-musl
     runs-on: ${{ matrix.runner }}
     timeout-minutes: 20
-    env:
-      MACOSX_DEPLOYMENT_TARGET: "11.0"
     steps:
       - uses: actions/checkout@v7
         with:
@@ -77,7 +79,6 @@ jobs:
         with:
           key: release-${{ matrix.target }}
       - name: Install musl
-        if: contains(matrix.target, 'musl')
         run: |
           sudo apt-get update -qq
           sudo apt-get install -y --no-install-recommends musl-tools
@@ -103,26 +104,12 @@ jobs:
           tar -czf "dist/$archive" -C stage neopane LICENSE README.md
           (cd dist && shasum -a 256 "$archive" > "$archive.sha256")
           cat "dist/$archive.sha256"
-      - name: Ensure Rosetta 2 for x86_64 smoke
-        if: matrix.target == 'x86_64-apple-darwin'
-        run: |
-          if [ "$(uname -m)" = "arm64" ] && ! arch -x86_64 /usr/bin/true >/dev/null 2>&1; then
-            softwareupdate --install-rosetta --agree-to-license
-            arch -x86_64 /usr/bin/true
-          fi
       - name: Install with install.sh, and run it
         run: |
-          run_target() {
-            if [ "$TARGET" = "x86_64-apple-darwin" ] && [ "$(uname -m)" = "arm64" ]; then
-              PATH="/usr/bin:/bin:$PATH" arch -x86_64 "$@"
-            else
-              "$@"
-            fi
-          }
-          NEOPANE_BASE_URL="file://$PWD/dist" NEOPANE_INSTALL_DIR="$RUNNER_TEMP/bin" run_target /bin/bash install.sh
-          installed=$(run_target "$RUNNER_TEMP/bin/neopane" --version)
+          NEOPANE_BASE_URL="file://$PWD/dist" NEOPANE_INSTALL_DIR="$RUNNER_TEMP/bin" /bin/bash install.sh
+          installed=$("$RUNNER_TEMP/bin/neopane" --version)
           echo "$installed"
-          run_target "$RUNNER_TEMP/bin/npane" --help >/dev/null
+          "$RUNNER_TEMP/bin/npane" --help >/dev/null
           version=$(cargo metadata --no-deps --format-version 1 | jq -r '.packages[0].version')
           case "$installed" in
             "neopane $version "*) ;;
@@ -131,10 +118,7 @@ jobs:
               exit 1
               ;;
           esac
-        env:
-          TARGET: ${{ matrix.target }}
       - name: Linked statically
-        if: contains(matrix.target, 'musl')
         run: |
           info=$(file "target/${{ matrix.target }}/release/neopane")
           echo "$info"
@@ -146,8 +130,107 @@ jobs:
           retention-days: 1
           if-no-files-found: error
 
+  build-macos:
+    name: macOS (aarch64 + x86_64)
+    if: >-
+      ${{
+        github.event_name != 'pull_request'
+        || !(
+          github.event.pull_request.head.repo.full_name == github.repository
+          && (startsWith(github.head_ref, 'release-please--') || startsWith(github.head_ref, 'dependabot/'))
+          && github.event.pull_request.user.type == 'Bot'
+        )
+      }}
+    runs-on: macos-15
+    timeout-minutes: 25
+    env:
+      MACOSX_DEPLOYMENT_TARGET: "11.0"
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ inputs.tag }}
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-apple-darwin,x86_64-apple-darwin
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: release-macos
+      - name: Check the tag is the crate's version
+        if: inputs.tag != ''
+        run: |
+          version=$(cargo metadata --no-deps --format-version 1 | jq -r '.packages[0].version')
+          if [ "$TAG" != "v$version" ]; then
+            echo "::error::tag $TAG isn't v$version, Cargo.toml's version"
+            exit 1
+          fi
+        env:
+          TAG: ${{ inputs.tag }}
+      - name: Ensure Rosetta 2 for x86_64 smoke
+        run: |
+          if [ "$(uname -m)" = "arm64" ] && ! arch -x86_64 /usr/bin/true >/dev/null 2>&1; then
+            softwareupdate --install-rosetta --agree-to-license
+            arch -x86_64 /usr/bin/true
+          fi
+      - name: Build, package, and smoke-test macOS archives (aarch64 + x86_64)
+        run: |
+          set -euo pipefail
+          run_target() {
+            local target="$1"
+            shift
+            if [ "$target" = "x86_64-apple-darwin" ] && [ "$(uname -m)" = "arm64" ]; then
+              PATH="/usr/bin:/bin:$PATH" arch -x86_64 "$@"
+            else
+              "$@"
+            fi
+          }
+
+          version=$(cargo metadata --no-deps --format-version 1 | jq -r '.packages[0].version')
+          mkdir -p dist
+
+          for target in aarch64-apple-darwin x86_64-apple-darwin; do
+            cargo build --locked --release --target "$target"
+            archive="neopane-${target}.tar.gz"
+            stage="stage/${target}"
+            rm -rf "$stage"
+            mkdir -p "$stage"
+            cp "target/${target}/release/neopane" LICENSE README.md "$stage/"
+            COPYFILE_DISABLE=1 tar -czf "dist/$archive" -C "$stage" neopane LICENSE README.md
+            (cd dist && shasum -a 256 "$archive" > "$archive.sha256")
+            cat "dist/$archive.sha256"
+
+            install_dir="$RUNNER_TEMP/bin-${target}"
+            rm -rf "$install_dir"
+            NEOPANE_BASE_URL="file://$PWD/dist" NEOPANE_INSTALL_DIR="$install_dir" run_target "$target" /bin/bash install.sh
+            installed=$(run_target "$target" "$install_dir/neopane" --version)
+            echo "$target => $installed"
+            run_target "$target" "$install_dir/npane" --help >/dev/null
+            case "$installed" in
+              "neopane $version "*) ;;
+              *)
+                echo "::error::expected neopane $version for $target, got: $installed"
+                exit 1
+                ;;
+            esac
+          done
+      - uses: actions/upload-artifact@v7
+        with:
+          name: neopane-macos
+          path: dist/
+          retention-days: 1
+          if-no-files-found: error
+
   package:
     name: cargo package
+    if: >-
+      ${{
+        github.event_name != 'pull_request'
+        || !(
+          github.event.pull_request.head.repo.full_name == github.repository
+          && (startsWith(github.head_ref, 'release-please--') || startsWith(github.head_ref, 'dependabot/'))
+          && github.event.pull_request.user.type == 'Bot'
+        )
+      }}
     runs-on: ubuntu-latest
     timeout-minutes: 15
     steps:
@@ -162,7 +245,7 @@ jobs:
   verify-formula:
     name: Verify Homebrew formula
     if: inputs.tag == ''
-    needs: build
+    needs: [build-linux, build-macos]
     runs-on: ubuntu-latest
     timeout-minutes: 5
     steps:
@@ -187,7 +270,7 @@ jobs:
 
   release:
     if: inputs.tag != ''
-    needs: [build, package]
+    needs: [build-linux, build-macos, package]
     runs-on: ubuntu-latest
     timeout-minutes: 10
     permissions:

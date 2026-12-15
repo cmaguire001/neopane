@@ -11,7 +11,7 @@ runs:
       uses: actions/cache@v6
       with:
         path: /tmp/neopane-ci-tools
-        key: ci-tools-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('scripts/install-nvim.sh', 'scripts/install-zellij.sh', 'scripts/install-herdr.sh', 'scripts/install-hc.sh') }}
+        key: ci-tools-v2-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('scripts/install-nvim.sh', 'scripts/install-zellij.sh', 'scripts/install-herdr.sh', 'scripts/install-hc.sh', '.github/actions/setup-test-tools/action.yml') }}
 
     - name: Install pinned test tools
       if: steps.tools-cache.outputs.cache-hit != 'true'
@@ -45,6 +45,63 @@ runs:
           exit "$rc"
         fi
 
+    # Install and bundle a relocatable macOS tmux 3.8+ into /tmp/neopane-ci-tools/tmux
+    # on cache miss only so subsequent CI runs restore it from cache without touching Homebrew.
+    - name: Install and bundle tmux (macOS, cache miss only)
+      if: runner.os == 'macOS' && steps.tools-cache.outputs.cache-hit != 'true'
+      shell: bash
+      run: |
+        set -euo pipefail
+        export HOMEBREW_NO_AUTO_UPDATE=1
+        export HOMEBREW_NO_INSTALL_CLEANUP=1
+
+        install_tmux() {
+          if brew list --formula tmux >/dev/null 2>&1; then
+            brew upgrade tmux || true
+          else
+            brew install tmux
+          fi
+        }
+
+        if ! install_tmux; then
+          unset HOMEBREW_NO_AUTO_UPDATE HOMEBREW_NO_INSTALL_FROM_API
+          brew update
+          install_tmux
+        fi
+
+        tmux_src=$(command -v tmux)
+        dest=/tmp/neopane-ci-tools/tmux
+        mkdir -p "$dest/bin" "$dest/lib"
+        cp -L "$tmux_src" "$dest/bin/tmux"
+        chmod 755 "$dest/bin/tmux"
+
+        bundle_deps() {
+          local target="$1"
+          local rel_prefix="$2"
+          local dep base
+          while read -r dep _; do
+            [ -n "$dep" ] || continue
+            case "$dep" in
+              /usr/lib/*|/System/*|@*) continue ;;
+            esac
+            base=$(basename "$dep")
+            if [ ! -f "$dest/lib/$base" ]; then
+              cp -L "$dep" "$dest/lib/$base"
+              chmod 755 "$dest/lib/$base"
+              install_name_tool -id "@loader_path/$base" "$dest/lib/$base" 2>/dev/null
+              bundle_deps "$dest/lib/$base" "@loader_path"
+            fi
+            install_name_tool -change "$dep" "$rel_prefix/$base" "$target" 2>/dev/null
+          done < <(otool -L "$target" | tail -n +2)
+        }
+
+        bundle_deps "$dest/bin/tmux" "@loader_path/../lib"
+        for f in "$dest/lib"/*.dylib "$dest/bin/tmux"; do
+          codesign --force --sign - "$f" >/dev/null 2>&1
+        done
+
+        "$dest/bin/tmux" -V
+
     - name: Expose pinned test tools on PATH
       shell: bash
       run: |
@@ -55,38 +112,19 @@ runs:
           echo "$dir/zellij"
           echo "$dir/herdr"
           echo "$dir/hc"
+          if [ -d "$dir/tmux/bin" ]; then
+            echo "$dir/tmux/bin"
+          fi
         } >> "$GITHUB_PATH"
-        export PATH="$dir/nvim/bin:$dir/zellij:$dir/herdr:$dir/hc:$PATH"
+        export PATH="$dir/nvim/bin:$dir/zellij:$dir/herdr:$dir/hc:$dir/tmux/bin:$PATH"
         nvim_v=$(nvim --version)
         echo "${nvim_v%%$'\n'*}"
         zellij --version
         herdr --version
         hc --version
-
-    - name: Install tmux (macOS)
-      if: runner.os == 'macOS'
-      shell: bash
-      run: |
-        set -euo pipefail
-        unset HOMEBREW_NO_AUTO_UPDATE HOMEBREW_NO_INSTALL_FROM_API
-        export HOMEBREW_NO_INSTALL_CLEANUP=1
-        # Blacksmith's macOS image can ship an older Homebrew binary whose
-        # install-step runner cannot parse current JSON API bottles (e.g.
-        # tmux 3.8a), alongside untrusted third-party taps we don't use.
-        # Drop third-party taps so `brew update` only updates Homebrew itself.
-        while IFS= read -r tap; do
-          case "$tap" in
-            "" | homebrew/*) ;;
-            *) brew untap --force "$tap" || true ;;
-          esac
-        done < <(brew tap)
-        brew update
-        if brew list --formula tmux >/dev/null 2>&1; then
-          brew upgrade tmux
-        else
-          brew install tmux
+        if [ -x "$dir/tmux/bin/tmux" ]; then
+          tmux -V
         fi
-        tmux -V
 
     - name: Install tmux (Linux)
       if: runner.os == 'Linux'
